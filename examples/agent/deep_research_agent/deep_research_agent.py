@@ -4,20 +4,12 @@
 import os
 import json
 
-from typing import Type, Optional, Any, Tuple
+from typing import Type, Optional, Any, Tuple, List
 from datetime import datetime
 from copy import deepcopy
-import shortuuid
 from pydantic import BaseModel
 
-from built_in_prompt.promptmodule import (
-    SubtasksDecomposition,
-    WebExtraction,
-    FollowupJudge,
-    ReflectFailure,
-)
 from utils import (
-    truncate_search_result,
     load_prompt_dict,
     get_dynamic_tool_call_json,
     get_structure_output,
@@ -41,6 +33,11 @@ from agentscope.message import (
     ToolResultBlock,
 )
 
+from tool_resolver import ToolResolver
+from subtask_manager import SubtaskManager, SubTaskItem
+from search_orchestrator import SearchOrchestrator
+from reflection_report import ReflectionReportManager
+
 
 _DEEP_RESEARCH_AGENT_DEFAULT_SYS_PROMPT = "You're a helpful assistant."
 
@@ -51,14 +48,6 @@ _LOG_PATH = os.path.join(
 )
 os.makedirs(_LOG_DIR, exist_ok=True)
 setup_logger(level="INFO", filepath=_LOG_PATH)
-
-
-class SubTaskItem(BaseModel):
-    """Subtask item of deep research agent."""
-
-    objective: str
-    working_plan: Optional[str] = None
-    knowledge_gaps: Optional[str] = None
 
 
 class DeepResearchAgent(ReActAgent):
@@ -79,9 +68,9 @@ class DeepResearchAgent(ReActAgent):
         )
         response = await agent(
             Msg(
-                name=“user”,
+                name="user",
                 content="Please give me a survey of the LLM-empowered agent.",
-                role=“user”
+                role="user"
             )
         )
         ```
@@ -135,11 +124,8 @@ class DeepResearchAgent(ReActAgent):
         Returns:
             None
         """
-
-        # initialization of prompts
         self.prompt_dict = load_prompt_dict()
 
-        # Enhance the system prompt for deep research agent
         add_note = self.prompt_dict["add_note"].format_map(
             {"finish_function_name": f"`{self.finish_function_name}`"},
         )
@@ -160,34 +146,150 @@ class DeepResearchAgent(ReActAgent):
         self.max_tool_results_words = max_tool_results_words
         self.memory = memory
         self.tmp_file_storage_dir = tmp_file_storage_dir
-        self.current_subtask = []
 
-        # register all necessary tools for deep research agent
         self.toolkit.register_tool_function(view_text_file)
         self.toolkit.register_tool_function(write_text_file)
         self._search_mcp_client = search_mcp_client
         self._mcp_initialized = False
 
-        self.search_function = "tavily-search"
-        self.extract_function = "tavily-extract"
-        self.read_file_function = "view_text_file"
-        self.write_file_function = "write_text_file"
-        self.summarize_function = "summarize_intermediate_results"
+        self._tool_resolver = ToolResolver()
 
-        self.intermediate_memory = []
-        self.report_path_based = self.name + datetime.now().strftime(
-            "%y%m%d%H%M%S",
+        self._subtask_manager = SubtaskManager(
+            max_depth=self.max_depth,
+            prompt_dict=self.prompt_dict,
+            model=self.model,
+            get_model_output=self.get_model_output,
         )
-        self.report_index = 1
+
+        self._intermediate_memory: List[Msg] = []
+
+        self._search_orchestrator = SearchOrchestrator(
+            max_depth=self.max_depth,
+            max_tool_results_words=self.max_tool_results_words,
+            prompt_dict=self.prompt_dict,
+            model=self.model,
+            toolkit=self.toolkit,
+            get_model_output=self.get_model_output,
+            print_func=self.print,
+            summarize_intermediate_results_func=self.summarize_intermediate_results,
+            subtask_manager=self._subtask_manager,
+            tool_resolver=self._tool_resolver,
+            intermediate_memory=self._intermediate_memory,
+        )
+
+        self._reflection_report_manager = ReflectionReportManager(
+            name=self.name,
+            tmp_file_storage_dir=self.tmp_file_storage_dir,
+            prompt_dict=self.prompt_dict,
+            model=self.model,
+            memory=self.memory,
+            get_model_output=self.get_model_output,
+            subtask_manager=self._subtask_manager,
+            tool_resolver=self._tool_resolver,
+            call_specific_tool_func=self.call_specific_tool,
+            intermediate_memory=self._intermediate_memory,
+        )
+
         self._required_structured_model = None
         self.user_query = None
 
-        # add functions into toolkit
         self.toolkit.register_tool_function(self.generate_response)
         self.toolkit.register_tool_function(self.reflect_failure)
         self.toolkit.register_tool_function(
             self.summarize_intermediate_results,
         )
+
+    @property
+    def search_function(self) -> str:
+        """Get the search tool name."""
+        return self._tool_resolver.search_function
+
+    @search_function.setter
+    def search_function(self, value: str) -> None:
+        """Set the search tool name."""
+        self._tool_resolver.search_function = value
+
+    @property
+    def extract_function(self) -> str:
+        """Get the extract tool name."""
+        return self._tool_resolver.extract_function
+
+    @extract_function.setter
+    def extract_function(self, value: str) -> None:
+        """Set the extract tool name."""
+        self._tool_resolver.extract_function = value
+
+    @property
+    def read_file_function(self) -> str:
+        """Get the read file tool name."""
+        return self._tool_resolver.read_file_function
+
+    @read_file_function.setter
+    def read_file_function(self, value: str) -> None:
+        """Set the read file tool name."""
+        self._tool_resolver.read_file_function = value
+
+    @property
+    def write_file_function(self) -> str:
+        """Get the write file tool name."""
+        return self._tool_resolver.write_file_function
+
+    @write_file_function.setter
+    def write_file_function(self, value: str) -> None:
+        """Set the write file tool name."""
+        self._tool_resolver.write_file_function = value
+
+    @property
+    def summarize_function(self) -> str:
+        """Get the summarize tool name."""
+        return self._tool_resolver.summarize_function
+
+    @summarize_function.setter
+    def summarize_function(self, value: str) -> None:
+        """Set the summarize tool name."""
+        self._tool_resolver.summarize_function = value
+
+    @property
+    def current_subtask(self) -> List[SubTaskItem]:
+        """Get the current subtask list."""
+        return self._subtask_manager.current_subtask
+
+    @current_subtask.setter
+    def current_subtask(self, value: List[SubTaskItem]) -> None:
+        """Set the current subtask list."""
+        self._subtask_manager.current_subtask = value
+
+    @property
+    def intermediate_memory(self) -> List[Msg]:
+        """Get the intermediate memory list."""
+        return self._intermediate_memory
+
+    @intermediate_memory.setter
+    def intermediate_memory(self, value: List[Msg]) -> None:
+        """Set the intermediate memory list."""
+        self._intermediate_memory = value
+        self._reflection_report_manager.intermediate_memory = value
+        self._search_orchestrator.intermediate_memory = value
+
+    @property
+    def report_path_based(self) -> str:
+        """Get the report path base."""
+        return self._reflection_report_manager.report_path_based
+
+    @report_path_based.setter
+    def report_path_based(self, value: str) -> None:
+        """Set the report path base."""
+        self._reflection_report_manager.report_path_based = value
+
+    @property
+    def report_index(self) -> int:
+        """Get the report index."""
+        return self._reflection_report_manager.report_index
+
+    @report_index.setter
+    def report_index(self, value: int) -> None:
+        """Set the report index."""
+        self._reflection_report_manager.report_index = value
 
     async def _ensure_mcp_initialized(self) -> None:
         """Ensure MCP client is properly initialized.
@@ -204,7 +306,6 @@ class DeepResearchAgent(ReActAgent):
         structured_model: Type[BaseModel] | None = None,
     ) -> Msg:
         """The reply method of the agent."""
-        # Ensure MCP client is initialized before processing
         await self._ensure_mcp_initialized()
         if isinstance(msg, list):
             if len(msg) == 0:
@@ -213,22 +314,17 @@ class DeepResearchAgent(ReActAgent):
         else:
             current_msg = msg
 
-        # Maintain the subtask list
         self.user_query = current_msg.get_text_content()
-        self.current_subtask.append(
-            SubTaskItem(objective=self.user_query),
-        )
+        self._reflection_report_manager.user_query = self.user_query
+        self._subtask_manager.add_subtask(self.user_query)
 
-        # Identify the expected output and generate a plan
         await self.decompose_and_expand_subtask()
         current_msg.content += (
-            f"\nExpected Output:\n{self.current_subtask[0].knowledge_gaps}"
+            f"\nExpected Output:\n{self._subtask_manager.get_root_subtask().knowledge_gaps}"
         )
 
-        # Add user query message to memory
-        await self.memory.add(current_msg)  # type: ignore
+        await self.memory.add(current_msg)
 
-        # Record structured output model if provided
         if structured_model:
             self._required_structured_model = structured_model
             self.toolkit.set_extended_model(
@@ -237,23 +333,21 @@ class DeepResearchAgent(ReActAgent):
             )
 
         for _ in range(self.max_iters):
-            # Generate the working plan first
-            if not self.current_subtask[-1].working_plan:
+            if not self._subtask_manager.get_current_subtask().working_plan:
                 await self.decompose_and_expand_subtask()
 
-            # Write the instruction for reasoning
-            cur_plan = self.current_subtask[-1].working_plan
-            cur_know_gap = self.current_subtask[-1].knowledge_gaps
+            cur_plan = self._subtask_manager.get_current_subtask().working_plan
+            cur_know_gap = self._subtask_manager.get_current_subtask().knowledge_gaps
             reasoning_prompt = self.prompt_dict["reasoning_prompt"].format_map(
                 {
-                    "objective": self.current_subtask[-1].objective,
+                    "objective": self._subtask_manager.get_current_subtask().objective,
                     "plan": cur_plan
                     if cur_plan
                     else "There is no working plan now.",
                     "knowledge_gap": f"## Knowledge Gaps:\n {cur_know_gap}"
                     if cur_know_gap
                     else "",
-                    "depth": len(self.current_subtask),
+                    "depth": self._subtask_manager.get_depth(),
                 },
             )
             reasoning_prompt_msg = Msg(
@@ -268,13 +362,11 @@ class DeepResearchAgent(ReActAgent):
             )
             self.intermediate_memory.append(reasoning_prompt_msg)
 
-            # Reasoning to generate tool calls
-            backup_memory = deepcopy(self.memory)  # type: ignore
-            await self.memory.add(self.intermediate_memory)  # type: ignore
+            backup_memory = deepcopy(self.memory)
+            await self.memory.add(self.intermediate_memory)
             msg_reasoning = await self._reasoning()
             self.memory = backup_memory
 
-            # Calling the tools
             for tool_call in msg_reasoning.get_content_blocks("tool_use"):
                 self.intermediate_memory.append(
                     Msg(
@@ -282,14 +374,13 @@ class DeepResearchAgent(ReActAgent):
                         content=[tool_call],
                         role="assistant",
                     ),
-                )  # add tool_use memory
+                )
                 msg_response = await self._acting(tool_call)
                 if msg_response:
                     await self.memory.add(msg_response)
-                    self.current_subtask = []
+                    self._subtask_manager.clear_subtasks()
                     return msg_response
 
-        # When the maximum iterations are reached, summarize all the findings
         return await self._summarizing()
 
     async def _acting(self, tool_call: ToolUseBlock) -> Msg | None:
@@ -324,17 +415,13 @@ class DeepResearchAgent(ReActAgent):
         intermediate_report = ""
         chunk = ""
         try:
-            # Execute the tool call
             tool_res = await self.toolkit.call_tool_function(tool_call)
 
-            # Async generator handling
             async for chunk in tool_res:
-                # Turn into a tool result block
-                tool_res_msg.content[0][  # type: ignore[index]
+                tool_res_msg.content[0][
                     "output"
                 ] = chunk.content
 
-                # Skip the printing of the finish function call
                 if (
                     tool_call["name"] != self.finish_function_name
                     or tool_call["name"] == self.finish_function_name
@@ -342,17 +429,15 @@ class DeepResearchAgent(ReActAgent):
                 ):
                     await self.print(tool_res_msg, chunk.is_last)
 
-                # Return message if generate_response is called successfully
                 if tool_call[
                     "name"
                 ] == self.finish_function_name and chunk.metadata.get(
                     "success",
                     True,
                 ):
-                    if len(self.current_subtask) == 0:
+                    if not self._subtask_manager.has_subtasks():
                         return chunk.metadata.get("response_msg")
 
-                # Summarize intermediate results into a draft report
                 elif tool_call["name"] == self.summarize_function:
                     self.intermediate_memory = []
                     await self.memory.add(
@@ -368,17 +453,11 @@ class DeepResearchAgent(ReActAgent):
                         ),
                     )
 
-                # Truncate the web extract results that exceeds max length
-                elif tool_call["name"] in [
-                    self.search_function,
-                    self.extract_function,
-                ]:
-                    tool_res_msg.content[0]["output"] = truncate_search_result(
+                elif self._tool_resolver.is_search_or_extract_tool(tool_call["name"]):
+                    tool_res_msg.content[0]["output"] = self._search_orchestrator.truncate_search_result(
                         tool_res_msg.content[0]["output"],
-                        self.max_tool_results_words,
                     )
 
-                # Update memory when an intermediate report is generated
                 if isinstance(chunk.metadata, dict) and chunk.metadata.get(
                     "update_memory",
                 ):
@@ -389,13 +468,13 @@ class DeepResearchAgent(ReActAgent):
             return None
 
         finally:
-            # Record the tool result message in the intermediate memory
-            if tool_call["name"] != self.summarize_function:
+            if not self._tool_resolver.is_summarize_tool(tool_call["name"]):
                 self.intermediate_memory.append(tool_res_msg)
 
-            # Read more information from the web page if necessary
-            if tool_call["name"] == self.search_function:
-                extract_res = await self._follow_up(chunk.content, tool_call)
+            if self._tool_resolver.is_search_tool(tool_call["name"]):
+                extract_res = await self._search_orchestrator.follow_up(
+                    chunk.content, tool_call
+                )
                 if isinstance(
                     extract_res.metadata,
                     dict,
@@ -416,7 +495,6 @@ class DeepResearchAgent(ReActAgent):
                         ),
                     )
 
-            # Update memory with the intermediate report
             if update_memory:
                 self.intermediate_memory = []
                 await self.memory.add(
@@ -486,38 +564,7 @@ class DeepResearchAgent(ReActAgent):
             func_name (str): name of the tool.
             params (dict): input parameters of the tool.
         """
-        tool_call = ToolUseBlock(
-            id=shortuuid.uuid(),
-            type="tool_use",
-            name=func_name,
-            input=params,
-        )
-        tool_call_msg = Msg(
-            "assistant",
-            [tool_call],
-            role="assistant",
-        )
-
-        # get tool acting res
-        tool_res_msg = Msg(
-            "system",
-            [
-                ToolResultBlock(
-                    type="tool_result",
-                    id=tool_call["id"],
-                    name=tool_call["name"],
-                    output=[],
-                ),
-            ],
-            "system",
-        )
-        tool_res = await self.toolkit.call_tool_function(
-            tool_call,
-        )
-        async for chunk in tool_res:
-            tool_res_msg.content[0]["output"] = chunk.content
-
-        return tool_call_msg, tool_res_msg
+        return await self._search_orchestrator.call_specific_tool(func_name, params)
 
     async def decompose_and_expand_subtask(self) -> ToolResponse:
         """Identify the knowledge gaps of the current subtask and generate a
@@ -529,212 +576,7 @@ class DeepResearchAgent(ReActAgent):
                 The knowledge gaps and working plan of the current subtask
                 in JSON format.
         """
-        if len(self.current_subtask) <= self.max_depth:
-            decompose_sys_prompt = self.prompt_dict["decompose_sys_prompt"]
-
-            previous_plan = ""
-            for i, subtask in enumerate(self.current_subtask):
-                previous_plan += f"The {i}-th plan: {subtask.working_plan}\n"
-            previous_plan_inst = self.prompt_dict[
-                "previous_plan_inst"
-            ].format_map(
-                {
-                    "previous_plan": previous_plan,
-                    "objective": self.current_subtask[-1].objective,
-                },
-            )
-
-            try:
-                gaps_and_plan = await self.get_model_output(
-                    msgs=[
-                        Msg("system", decompose_sys_prompt, "system"),
-                        Msg("user", previous_plan_inst, "user"),
-                    ],
-                    format_template=SubtasksDecomposition,
-                    stream=self.model.stream,
-                )
-                response = json.dumps(
-                    gaps_and_plan,
-                    indent=2,
-                    ensure_ascii=False,
-                )
-            except Exception:  # noqa: F841
-                gaps_and_plan = {}
-                response = self.prompt_dict["retry_hint"].format_map(
-                    {"state": "decomposing the subtask"},
-                )
-            self.current_subtask[-1].knowledge_gaps = gaps_and_plan.get(
-                "knowledge_gaps",
-                None,
-            )
-            self.current_subtask[-1].working_plan = gaps_and_plan.get(
-                "working_plan",
-                None,
-            )
-            return ToolResponse(
-                content=[
-                    TextBlock(
-                        type="text",
-                        text=response,
-                    ),
-                ],
-            )
-        return ToolResponse(
-            content=[
-                TextBlock(
-                    type="text",
-                    text=self.prompt_dict["max_depth_hint"],
-                ),
-            ],
-        )
-
-    async def _follow_up(
-        self,
-        search_results: list | str,
-        tool_call: ToolUseBlock,
-    ) -> ToolResponse:
-        """Read the website more intensively to mine more information for
-        the task. And generate a follow-up subtask if necessary to perform
-        deep search.
-        """
-
-        if len(self.current_subtask) < self.max_depth:
-            # Step#1: query expansion
-            expansion_sys_prompt = self.prompt_dict["expansion_sys_prompt"]
-            expansion_inst = self.prompt_dict["expansion_inst"].format_map(
-                {
-                    "objective": tool_call["input"].get("query", ""),
-                    "checklist": self.current_subtask[0].knowledge_gaps,
-                    "knowledge_gaps": self.current_subtask[-1].working_plan,
-                    "search_results": search_results,
-                },
-            )
-
-            try:
-                follow_up_subtask = await self.get_model_output(
-                    msgs=[
-                        Msg("system", expansion_sys_prompt, "system"),
-                        Msg("user", expansion_inst, "user"),
-                    ],
-                    format_template=WebExtraction,
-                    stream=self.model.stream,
-                )
-            except Exception:  # noqa: F841
-                follow_up_subtask = {}
-
-            #  Step #2: extract the url
-            if follow_up_subtask.get("need_more_information", False):
-                expansion_response_msg = Msg(
-                    "assistant",
-                    follow_up_subtask.get(
-                        "reasoning",
-                        "I need more information.",
-                    ),
-                    role="assistant",
-                )
-                urls = follow_up_subtask.get("url", None)
-                logger.info("Reading %s", urls)
-
-                # call the extract_function
-                params = {
-                    "urls": urls,
-                    "extract_depth": "basic",
-                }
-                (
-                    extract_tool_use_msg,
-                    extract_tool_res_msg,
-                ) = await self.call_specific_tool(
-                    func_name=self.extract_function,
-                    params=params,
-                )
-                self.intermediate_memory.append(extract_tool_use_msg)
-
-                extract_tool_res_msg.content[0][
-                    "output"
-                ] = truncate_search_result(
-                    extract_tool_res_msg.content[0]["output"],
-                    self.max_tool_results_words,
-                )
-                # await self.memory.add(tool_res_msg)
-                await self.print(extract_tool_res_msg, True)
-                self.intermediate_memory.append(extract_tool_res_msg)
-
-                # Step #4: follow up judge
-                try:
-                    follow_up_response = await self.get_model_output(
-                        msgs=[
-                            Msg("user", expansion_inst, "user"),
-                            expansion_response_msg,
-                            extract_tool_use_msg,
-                            extract_tool_res_msg,
-                            Msg(
-                                "user",
-                                self.prompt_dict["follow_up_judge_sys_prompt"],
-                                role="user",
-                            ),
-                        ],
-                        format_template=FollowupJudge,
-                        stream=self.model.stream,
-                    )
-                except Exception:  # noqa: F841
-                    follow_up_response = {}
-                if not follow_up_response.get("is_sufficient", True):
-                    subtasks = follow_up_subtask.get("subtask", None)
-                    logger.info("Figuring out %s", subtasks)
-                    intermediate_report = (
-                        await self.summarize_intermediate_results()
-                    )
-                    self.current_subtask.append(
-                        SubTaskItem(objective=subtasks),
-                    )
-                    return ToolResponse(
-                        content=[
-                            TextBlock(
-                                type="text",
-                                text=follow_up_response.get(
-                                    "reasoning",
-                                    self.prompt_dict["need_deeper_hint"],
-                                ),
-                            ),
-                        ],
-                        metadata={
-                            "update_memory": True,
-                            "intermediate_report": intermediate_report,
-                        },
-                    )
-                else:
-                    return ToolResponse(
-                        content=[
-                            TextBlock(
-                                type="text",
-                                text=follow_up_response.get(
-                                    "reasoning",
-                                    self.prompt_dict["sufficient_hint"],
-                                ),
-                            ),
-                        ],
-                    )
-            else:
-                return ToolResponse(
-                    content=[
-                        TextBlock(
-                            type="text",
-                            text=follow_up_subtask.get(
-                                "reasoning",
-                                self.prompt_dict["sufficient_hint"],
-                            ),
-                        ),
-                    ],
-                )
-        else:
-            return ToolResponse(
-                content=[
-                    TextBlock(
-                        type="text",
-                        text=self.prompt_dict["max_depth_hint"],
-                    ),
-                ],
-            )
+        return await self._subtask_manager.decompose_and_expand_subtask()
 
     async def summarize_intermediate_results(self) -> ToolResponse:
         """Summarize the intermediate results into a report when a step
@@ -744,234 +586,12 @@ class DeepResearchAgent(ReActAgent):
             ToolResponse:
                 The summarized draft report.
         """
-        if len(self.intermediate_memory) == 0:
-            return ToolResponse(
-                content=[
-                    TextBlock(
-                        type="text",
-                        text=self.prompt_dict["no_result_hint"],
-                    ),
-                ],
-            )
-        # agent actively call this tool
-        if self.intermediate_memory[-1].name == self.summarize_function:
-            blocks = await self.get_model_output(
-                msgs=self.intermediate_memory
-                + [
-                    Msg(
-                        "user",
-                        self.prompt_dict["summarize_hint"].format_map(
-                            {
-                                "plan": self.current_subtask[-1].working_plan,
-                            },
-                        ),
-                        role="user",
-                    ),
-                ],
-                stream=self.model.stream,
-            )
-            self.current_subtask[-1].working_plan = blocks[0][
-                "text"
-            ]  # type: ignore[index]
-        report_prefix = "#" * len(self.current_subtask)
-        summarize_sys_prompt = self.prompt_dict[
-            "summarize_sys_prompt"
-        ].format_map(
-            {"report_prefix": report_prefix},
-        )
-        # get all tool result
-        tool_result = ""
-        for item in self.intermediate_memory:
-            if isinstance(item.content, str):
-                tool_result += item.content + "\n"
-            elif isinstance(item.content, list):
-                for each in item.content:
-                    if each["type"] == "tool_result":
-                        tool_result += str(each) + "\n"
-            else:
-                logger.warning(
-                    "Unknown content type: %s!",
-                    type(item.content),
-                )
-                continue
-        summarize_instruction = self.prompt_dict["summarize_inst"].format_map(
-            {
-                "objective": self.current_subtask[0].objective,
-                "knowledge_gaps": self.current_subtask[0].knowledge_gaps,
-                "working_plan": self.current_subtask[-1].working_plan,
-                "tool_result": tool_result,
-            },
-        )
-
-        blocks = await self.get_model_output(
-            msgs=[
-                Msg("system", summarize_sys_prompt, "system"),
-                Msg("user", summarize_instruction, "user"),
-            ],
-            stream=self.model.stream,
-        )
-        intermediate_report = blocks[0]["text"]  # type: ignore[index]
-
-        # Write the intermediate report
-        intermediate_report_path = os.path.join(
-            self.tmp_file_storage_dir,
-            f"{self.report_path_based}_"
-            f"{self.user_query}_inprocess_report_{self.report_index}.md",
-        )
-        self.report_index += 1
-        params = {
-            "file_path": intermediate_report_path,
-            "content": intermediate_report,
-        }
-        await self.call_specific_tool(
-            func_name=self.write_file_function,
-            params=params,
-        )
-        logger.info(
-            "Storing the intermediate findings: %s",
-            intermediate_report,
-        )
-        if (
-            self.intermediate_memory[-1].has_content_blocks("tool_use")
-            and self.intermediate_memory[-1].get_content_blocks("tool_use")[0][
-                "name"
-            ]
-            == self.summarize_function
-        ):
-            return ToolResponse(
-                content=[
-                    TextBlock(
-                        type="text",
-                        text=self.prompt_dict["update_report_hint"].format_map(
-                            {
-                                "intermediate_report": intermediate_report,
-                                "report_path": intermediate_report_path,
-                            },
-                        ),
-                    ),
-                ],
-            )
-        else:
-            return ToolResponse(
-                content=[
-                    TextBlock(
-                        type="text",
-                        text=self.prompt_dict["save_report_hint"].format_map(
-                            {
-                                "intermediate_report": intermediate_report,
-                            },
-                        ),
-                    ),
-                ],
-            )
-
-    async def _generate_deepresearch_report(
-        self,
-        checklist: str,
-    ) -> Tuple[Msg, str]:
-        """Collect and polish all draft reports into a final report.
-
-        Args:
-            checklist (`str`):
-                The expected output items of the original task.
-        """
-        reporting_sys_prompt = self.prompt_dict["reporting_sys_prompt"]
-        reporting_sys_prompt.format_map(
-            {
-                "original_task": self.user_query,
-                "checklist": checklist,
-            },
-        )
-
-        # Collect all intermediate reports
-        if self.report_index > 1:
-            inprocess_report = ""
-            for index in range(self.report_index):
-                params = {
-                    "file_path": os.path.join(
-                        self.tmp_file_storage_dir,
-                        f"{self.report_path_based}_"
-                        f"{self.user_query}_inprocess_report_{index + 1}.md",
-                    ),
-                }
-                _, read_draft_tool_res_msg = await self.call_specific_tool(
-                    func_name=self.read_file_function,
-                    params=params,
-                )
-                inprocess_report += (
-                    read_draft_tool_res_msg.content[0]["output"][0]["text"]
-                    + "\n"
-                )
-
-            msgs = [
-                Msg(
-                    "system",
-                    content=reporting_sys_prompt,
-                    role="system",
-                ),
-                Msg(
-                    "user",
-                    content=f"Draft report:\n{inprocess_report}",
-                    role="user",
-                ),
-            ]
-        else:  # Use only intermediate memory to generate report
-            msgs = [
-                Msg(
-                    "system",
-                    content=reporting_sys_prompt,
-                    role="system",
-                ),
-            ] + self.intermediate_memory
-
-        blocks = await self.get_model_output(
-            msgs=msgs,
-            stream=self.model.stream,
-        )
-        final_report_content = blocks[0]["text"]  # type: ignore[index]
-        logger.info(
-            "The final Report is generated: %s",
-            final_report_content,
-        )
-
-        # Write the final report into a file
-        detailed_report_path = os.path.join(
-            self.tmp_file_storage_dir,
-            f"{self.report_path_based}_detailed_report.md",
-        )
-
-        params = {
-            "file_path": detailed_report_path,
-            "content": final_report_content,
-        }
-        _, write_report_tool_res_msg = await self.call_specific_tool(
-            func_name=self.write_file_function,
-            params=params,
-        )
-
-        return write_report_tool_res_msg, detailed_report_path
+        return await self._reflection_report_manager.summarize_intermediate_results()
 
     async def _summarizing(self) -> Msg:
         """Generate a report based on the exsisting findings when the
         agent fails to solve the problem in the maximum iterations."""
-
-        (
-            summarized_content,
-            _,
-        ) = await self._generate_deepresearch_report(
-            checklist=self.current_subtask[0].knowledge_gaps,
-        )
-        summarize_result = Msg(
-            name=self.name,
-            role="assistant",
-            content=json.dumps(
-                summarized_content.content[0]["output"][0],
-                indent=2,
-                ensure_ascii=False,
-            ),
-        )
-        await self.memory.add(summarize_result)
-        return summarize_result
+        return await self._reflection_report_manager.summarizing()
 
     async def reflect_failure(self) -> ToolResponse:
         """Reflect on the failure of the action and determine to rephrase
@@ -981,108 +601,9 @@ class DeepResearchAgent(ReActAgent):
             ToolResponse:
                 The reflection about plan rephrasing and subtask decomposition.
         """
-        reflect_sys_prompt = self.prompt_dict["reflect_sys_prompt"]
-        conversation_history = ""
-        for msg in self.intermediate_memory:
-            conversation_history += (
-                json.dumps(
-                    {"role": "user", "content": msg.content},
-                    ensure_ascii=False,
-                    indent=2,
-                )
-                + "\n"
-            )
-        reflect_inst = self.prompt_dict["reflect_instruction"].format_map(
-            {
-                "conversation_history": conversation_history,
-                "plan": self.current_subtask[-1].working_plan,
-            },
-        )
-        try:
-            reflection = await self.get_model_output(
-                msgs=[
-                    Msg("system", reflect_sys_prompt, "system"),
-                    Msg("user", reflect_inst, "user"),
-                ],
-                format_template=ReflectFailure,
-                stream=self.model.stream,
-            )
-            response = json.dumps(
-                reflection,
-                indent=2,
-                ensure_ascii=False,
-            )
-        except Exception:  # noqa: F841
-            reflection = {}
-            response = self.prompt_dict["retry_hint"].format_map(
-                {"state": "making the reflection"},
-            )
+        return await self._reflection_report_manager.reflect_failure()
 
-        if reflection.get("rephrase_subtask", False) and reflection[
-            "rephrase_subtask"
-        ].get(
-            "need_rephrase",
-            False,
-        ):  # type: ignore[index]
-            self.current_subtask[-1].working_plan = reflection[
-                "rephrase_subtask"
-            ][
-                "rephrased_plan"
-            ]  # type: ignore[index]
-        elif reflection.get("decompose_subtask", False) and reflection[
-            "decompose_subtask"
-        ].get(
-            "need_decompose",
-            False,
-        ):  # type: ignore[index]
-            if len(self.current_subtask) <= self.max_depth:
-                intermediate_report = (
-                    await self.summarize_intermediate_results()
-                )
-                self.current_subtask.append(
-                    SubTaskItem(
-                        objective=reflection[
-                            "decompose_subtask"
-                        ].get(  # type: ignore[index]
-                            "failed_subtask",
-                            None,
-                        ),
-                    ),
-                )
-                return ToolResponse(
-                    content=[
-                        TextBlock(
-                            type="text",
-                            text=response,
-                        ),
-                    ],
-                    metadata={
-                        "update_memory": True,
-                        "intermediate_report": intermediate_report,
-                    },
-                )
-            else:
-                return ToolResponse(
-                    content=[
-                        TextBlock(
-                            type="text",
-                            text=self.prompt_dict["max_depth_hint"],
-                        ),
-                    ],
-                )
-        else:
-            pass
-        return ToolResponse(
-            content=[
-                TextBlock(
-                    type="text",
-                    text=response,
-                ),
-            ],
-        )
-
-    # pylint: disable=invalid-overridden-method, unused-argument
-    async def generate_response(  #
+    async def generate_response(
         self,
         response: str,
         **_kwargs: Any,
@@ -1097,55 +618,8 @@ class DeepResearchAgent(ReActAgent):
             response (`str`):
                 Your response to the user.
         """
-        checklist = self.current_subtask[0].knowledge_gaps
-        completed_subtask = self.current_subtask.pop()
-
-        if len(self.current_subtask) == 0:
-            (
-                summarized_content,
-                _,
-            ) = await self._generate_deepresearch_report(
-                checklist=checklist,
-            )
-            response_msg = Msg(
-                name=self.name,
-                role="assistant",
-                content=json.dumps(
-                    summarized_content.content[0]["output"][0],
-                    indent=2,
-                    ensure_ascii=False,
-                ),
-            )
-            return ToolResponse(
-                content=[
-                    TextBlock(
-                        type="text",
-                        text="Successfully generated detailed report.",
-                    ),
-                ],
-                metadata={
-                    "success": True,
-                    "response_msg": response_msg,
-                },
-                is_last=True,
-            )
-        else:
-            return ToolResponse(
-                content=[
-                    TextBlock(
-                        type="text",
-                        text=self.prompt_dict[
-                            "subtask_complete_hint"
-                        ].format_map(
-                            {
-                                "cur_obj": completed_subtask.objective,
-                                "next_obj": self.current_subtask[-1].objective,
-                            },
-                        ),
-                    ),
-                ],
-                metadata={
-                    "success": True,
-                },
-                is_last=True,
-            )
+        return await self._reflection_report_manager.generate_response(
+            response=response,
+            finish_function_name=self.finish_function_name,
+            **_kwargs,
+        )
