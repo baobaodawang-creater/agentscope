@@ -21,6 +21,7 @@ from utils import (
     load_prompt_dict,
     get_dynamic_tool_call_json,
     get_structure_output,
+    detect_mcp_tool_names,
 )
 
 from agentscope import logger, setup_logger
@@ -99,6 +100,8 @@ class DeepResearchAgent(ReActAgent):
         max_depth: int = 3,
         max_tool_results_words: int = 10000,
         tmp_file_storage_dir: str = "tmp",
+        search_function_name: str | None = None,
+        extract_function_name: str | None = None,
     ) -> None:
         """Initialize the Deep Research Agent.
 
@@ -132,6 +135,12 @@ class DeepResearchAgent(ReActAgent):
             tmp_file_storage_dir (str, optional):
                 The storage dir for generated files.
                 Default to 'tmp'
+            search_function_name (str, optional):
+                The name of the search tool function. If not provided,
+                it will be auto-detected from the MCP client.
+            extract_function_name (str, optional):
+                The name of the extract tool function. If not provided,
+                it will be auto-detected from the MCP client.
         Returns:
             None
         """
@@ -168,8 +177,10 @@ class DeepResearchAgent(ReActAgent):
         self._search_mcp_client = search_mcp_client
         self._mcp_initialized = False
 
-        self.search_function = "tavily-search"
-        self.extract_function = "tavily-extract"
+        self._search_function_name_override = search_function_name
+        self._extract_function_name_override = extract_function_name
+        self.search_function = search_function_name or "tavily-search"
+        self.extract_function = extract_function_name or "tavily-extract"
         self.read_file_function = "view_text_file"
         self.write_file_function = "write_text_file"
         self.summarize_function = "summarize_intermediate_results"
@@ -192,11 +203,56 @@ class DeepResearchAgent(ReActAgent):
     async def _ensure_mcp_initialized(self) -> None:
         """Ensure MCP client is properly initialized.
 
-        This method registers MCP tools if not already done.
+        This method registers MCP tools if not already done, and
+        auto-detects the actual search/extract tool names from the MCP client.
         """
         if not self._mcp_initialized:
             await self.toolkit.register_mcp_client(self._search_mcp_client)
             self._mcp_initialized = True
+            self._detect_and_set_tool_names()
+
+    def _detect_and_set_tool_names(self) -> None:
+        """Detect the actual search and extract tool names from registered MCP tools.
+
+        This method handles tool name variations that may exist in different
+        MCP server implementations:
+        - Search tools: 'tavily-search', 'tavily_search', 'search', etc.
+        - Extract tools: 'tavily-extract', 'tavily_extract', 'extract', etc.
+        """
+        if self._search_function_name_override and self._extract_function_name_override:
+            return
+
+        all_tools = list(self.toolkit.tools.keys())
+        logger.debug(
+            "Available MCP tools for detection: %s",
+            ", ".join(all_tools),
+        )
+
+        detected_search, detected_extract = detect_mcp_tool_names(
+            all_tools=all_tools,
+            search_override=self._search_function_name_override,
+            extract_override=self._extract_function_name_override,
+        )
+
+        if not self._search_function_name_override:
+            if detected_search:
+                self.search_function = detected_search
+            else:
+                logger.warning(
+                    "No search tool found in MCP client. "
+                    "Available tools: %s",
+                    ", ".join(all_tools),
+                )
+
+        if not self._extract_function_name_override:
+            if detected_extract:
+                self.extract_function = detected_extract
+            else:
+                logger.warning(
+                    "No extract tool found in MCP client. "
+                    "Available tools: %s",
+                    ", ".join(all_tools),
+                )
 
     async def reply(
         self,
