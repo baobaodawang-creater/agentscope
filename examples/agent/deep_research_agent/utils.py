@@ -53,23 +53,97 @@ def truncate_by_words(
     return truncated_sentence
 
 
+def detect_mcp_tool_names(
+    all_tools: list[str],
+    search_override: str | None = None,
+    extract_override: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Detect search and extract tool names from a list of MCP tool names.
+
+    This function handles tool name variations that may exist in different
+    MCP server implementations:
+    - Search tools: 'tavily-search', 'tavily_search', 'search', etc.
+    - Extract tools: 'tavily-extract', 'tavily_extract', 'extract', etc.
+
+    Priority for detection:
+    1. Tools with 'tavily' prefix are preferred
+    2. Tools with hyphens are preferred over underscores
+    3. Shorter names are preferred
+
+    Args:
+        all_tools: List of all available tool names from the MCP server.
+        search_override: Optional user-provided search tool name.
+        extract_override: Optional user-provided extract tool name.
+
+    Returns:
+        Tuple of (search_tool_name, extract_tool_name). If no matching
+        tool is found, returns None for that position.
+    """
+    from agentscope import logger
+
+    if search_override and extract_override:
+        return search_override, extract_override
+
+    search_candidates = [
+        name for name in all_tools
+        if "search" in name.lower() and "qna" not in name.lower()
+    ]
+    extract_candidates = [
+        name for name in all_tools
+        if "extract" in name.lower()
+    ]
+
+    def _sort_key(name: str) -> tuple:
+        return (
+            0 if "tavily" in name.lower() else 1,
+            0 if "-" in name else 1 if "_" in name else 2,
+            len(name),
+        )
+
+    search_tool = search_override
+    if not search_tool and search_candidates:
+        search_candidates.sort(key=_sort_key)
+        search_tool = search_candidates[0]
+        logger.info("Auto-detected search tool: %s", search_tool)
+
+    extract_tool = extract_override
+    if not extract_tool and extract_candidates:
+        extract_candidates.sort(key=_sort_key)
+        extract_tool = extract_candidates[0]
+        logger.info("Auto-detected extract tool: %s", extract_tool)
+
+    return search_tool, extract_tool
+
+
 def truncate_search_result(
     res: list,
     max_tool_results_words: int = 10000,
-    search_func: str = "tavily-search",
-    extract_function: str = "tavily-extract",
+    search_func: str | None = None,
+    extract_function: str | None = None,
 ) -> list:
-    """Truncate search result in deep research agent"""
-    if search_func != "tavily-search" or extract_function != "tavily-extract":
-        raise NotImplementedError(
-            "Specific implementation of truncation should be provided.",
-        )
+    """Truncate search result in deep research agent.
+
+    This function handles search results from various MCP search tools.
+    It supports results with a 'text' field (common in tavily-like APIs).
+
+    Args:
+        res: The search result list to truncate.
+        max_tool_results_words: Maximum number of words to keep.
+        search_func: Optional search tool name (for logging/debugging).
+        extract_function: Optional extract tool name (for logging/debugging).
+
+    Returns:
+        The truncated search result list.
+    """
+    if not isinstance(res, list):
+        return res
 
     for i, val in enumerate(res):
-        res[i]["text"] = truncate_by_words(
-            val["text"],
-            max_tool_results_words,
-        )
+        if isinstance(val, dict) and "text" in val:
+            res[i]["text"] = truncate_by_words(
+                val["text"],
+                max_tool_results_words,
+            )
 
     return res
 
