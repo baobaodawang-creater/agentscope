@@ -2,21 +2,18 @@
 """Model selection module for selecting the best performing model from
 candidates based on evaluation metrics."""
 import asyncio
-import logging
 from typing import List, Dict, Tuple, Optional, Callable
 from typing import Sequence, Union, Any
 from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from ...model import ChatModelBase
+from ..._logging import logger
 from .._workflow import WorkflowType, WorkflowOutput
 from .._config import _check_function_signature
 from .._judge import JudgeType, JudgeOutput
 from .._dataset import DatasetConfig
 from ...evaluate._evaluator._in_memory_exporter import _InMemoryExporter
-
-
-logger = logging.getLogger(__name__)
 
 
 def check_workflow_function(

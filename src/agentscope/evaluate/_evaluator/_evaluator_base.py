@@ -12,6 +12,7 @@ from .._task import Task
 from .._benchmark_base import BenchmarkBase
 from .._evaluator_storage import EvaluatorStorageBase
 from .._metric_base import MetricType
+from ..._logging import logger
 from ..._utils._common import _get_timestamp
 
 
@@ -228,14 +229,14 @@ class EvaluatorBase:
                             task.id
                         ] = eval_result.result
 
-            print("Repeat ID:", repeat_id)
+            logger.info("Repeat ID: %s", repeat_id)
 
             for metric, value in current_repeat["metrics"].items():
-                print("\tMetric:", metric)
-                print("\t\tType:", value["type"])
-                print("\t\tInvolved tasks:", value["involved_tasks"])
-                print("\t\tCompleted tasks:", value["completed_tasks"])
-                print("\t\tIncomplete tasks:", value["incomplete_tasks"])
+                logger.info("\tMetric: %s", metric)
+                logger.info("\t\tType: %s", value["type"])
+                logger.info("\t\tInvolved tasks: %s", value["involved_tasks"])
+                logger.info("\t\tCompleted tasks: %s", value["completed_tasks"])
+                logger.info("\t\tIncomplete tasks: %s", value["incomplete_tasks"])
 
                 if value["type"] == MetricType.CATEGORY:
                     # Count the distribution
@@ -252,8 +253,8 @@ class EvaluatorBase:
                         "min": min(scores),
                     }
 
-                print(
-                    "\t\tAggregation:",
+                logger.info(
+                    "\t\tAggregation: %s",
                     json.dumps(
                         value["aggregation"],
                         indent=4,
