@@ -261,7 +261,7 @@ class OllamaChatModel(ChatModelBase):
                         ),
                     )
                 except Exception as e:
-                    print(f"Error parsing tool call input: {e}")
+                    logger.warning(f"Error parsing tool call input: {e}")
 
             if response_id is None:
                 response_id = getattr(chunk, "id", None)
