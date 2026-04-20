@@ -312,6 +312,48 @@ asyncio.run(multi_agent_conversation())
 ```
 
 
+## Configuration
+
+### Log Level
+
+AgentScope supports configuring the log level through both environment variables and explicit code calls.
+
+**Method 1: Environment Variable (Recommended for development)**
+
+```bash
+# Set log level before running your script
+export AGENTSCOPE_LOG_LEVEL=DEBUG
+python your_script.py
+```
+
+Valid log levels (case-insensitive):
+- `DEBUG` - Detailed debug information
+- `INFO` - General runtime information (default)
+- `WARNING` - Warning messages
+- `ERROR` - Error messages
+- `CRITICAL` - Critical error messages
+
+**Method 2: Explicit Code Call**
+
+Use `agentscope.init()` or `setup_logger()` to set the log level programmatically:
+
+```python
+import agentscope
+
+# Option 1: Using agentscope.init()
+agentscope.init(
+    logging_level="DEBUG",  # or "INFO", "WARNING", "ERROR", "CRITICAL"
+    # logging_path="./app.log",  # Optional: save logs to file
+)
+
+# Option 2: Using setup_logger() directly
+from agentscope import setup_logger
+setup_logger(level="DEBUG", filepath="./app.log")
+```
+
+**Priority**: Explicit code calls (`agentscope.init()` or `setup_logger()`) take precedence over the `AGENTSCOPE_LOG_LEVEL` environment variable. If neither is set, the default level is `INFO`.
+
+
 ## Documentation
 
 - [Tutorial](https://doc.agentscope.io/tutorial/)

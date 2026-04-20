@@ -307,6 +307,48 @@ asyncio.run(multi_agent_conversation())
 ```
 
 
+## 配置
+
+### 日志级别
+
+AgentScope 支持通过环境变量和显式代码调用两种方式配置日志级别。
+
+**方式 1: 环境变量（推荐用于开发环境）**
+
+```bash
+# 在运行脚本前设置日志级别
+export AGENTSCOPE_LOG_LEVEL=DEBUG
+python your_script.py
+```
+
+有效的日志级别（不区分大小写）：
+- `DEBUG` - 详细的调试信息
+- `INFO` - 常规运行信息（默认值）
+- `WARNING` - 警告信息
+- `ERROR` - 错误信息
+- `CRITICAL` - 严重错误信息
+
+**方式 2: 显式代码调用**
+
+使用 `agentscope.init()` 或 `setup_logger()` 以编程方式设置日志级别：
+
+```python
+import agentscope
+
+# 方式 1: 使用 agentscope.init()
+agentscope.init(
+    logging_level="DEBUG",  # 或 "INFO", "WARNING", "ERROR", "CRITICAL"
+    # logging_path="./app.log",  # 可选：将日志保存到文件
+)
+
+# 方式 2: 直接使用 setup_logger()
+from agentscope import setup_logger
+setup_logger(level="DEBUG", filepath="./app.log")
+```
+
+**优先级**：显式代码调用（`agentscope.init()` 或 `setup_logger()`）优先于 `AGENTSCOPE_LOG_LEVEL` 环境变量。如果两者都未设置，默认级别为 `INFO`。
+
+
 ## 文档
 
 - [教程](https://doc.agentscope.io/zh_CN/tutorial/)
